@@ -1,0 +1,3 @@
+[workspace]
+members = ["gps-core", "gps-simulator"]
+resolver = "2"

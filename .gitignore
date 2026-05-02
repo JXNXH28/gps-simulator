@@ -1,0 +1,15 @@
+# Rust
+/target/
+Cargo.lock
+
+# Ephemeris data (decompressed)
+ephemeris/brdc3360.13n
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
