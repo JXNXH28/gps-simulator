@@ -2,7 +2,7 @@
 name = "gps-core"
 version = "0.1.0"
 edition = "2021"
-description = "High-precision GPS receiver simulation: RINEX parsing, IS-GPS-200 orbital mechanics, error models, NLS solver, RAIM, SBAS, and GBAS."
+description = "High-precision GPS receiver simulation: RINEX parsing, IS-GPS-200 orbital mechanics, error models, NLS solver, and RAIM integrity monitoring."
 keywords = ["gps", "gnss", "navigation", "simulation", "aviation"]
 categories = ["science", "simulation"]
 

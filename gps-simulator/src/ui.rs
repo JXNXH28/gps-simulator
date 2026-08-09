@@ -1,33 +1,23 @@
 use egui::RichText;
-use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
-use rand::SeedableRng;
-use std::collections::HashMap;
+use egui_plot::{Bar, BarChart, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, Points, Text};
 use std::collections::VecDeque;
+use std::f64::consts::TAU;
 
-use gps_core::{errors, noise, raim, rinex, satellite, solver};
+use gps_core::engine::{Fault, SimConfig, SimEngine, SimFrame};
+use gps_core::geodesy;
+use gps_core::rinex;
+use gps_core::satellite::C;
 
-const MUNICH_HEIGHT_M: f64 = 520.0;
-const MAX_HISTORY: usize = 600;
+const MAX_HISTORY: usize = 1800; // ~30 s at 60 fps for RMS window
+const TRUE_POS: [f64; 3] = [4_177_984.9, 855_793.5, 4_727_443.1];
+const SIM_T: f64 = 50_400.0;
 
-// ── Geometry helpers ──────────────────────────────────────────────────────────
-
-/// Convert ECEF position to geocentric (lat, lon) in radians.
-fn ecef_to_latlon(pos: &[f64; 3]) -> (f64, f64) {
-    let lat = f64::atan2(pos[2], (pos[0].powi(2) + pos[1].powi(2)).sqrt());
-    let lon = f64::atan2(pos[1], pos[0]);
-    (lat, lon)
-}
-
-/// Convert an ECEF displacement vector to local East-North-Up at a reference position.
-fn ecef_to_enu(delta: [f64; 3], ref_pos: &[f64; 3]) -> [f64; 3] {
-    let (lat, lon) = ecef_to_latlon(ref_pos);
-    let (sl, cl) = (lon.sin(), lon.cos());
-    let (sp, cp) = (lat.sin(), lat.cos());
-    let east = -sl * delta[0] + cl * delta[1];
-    let north = -sp * cl * delta[0] - sp * sl * delta[1] + cp * delta[2];
-    let up = cp * cl * delta[0] + cp * sl * delta[1] + sp * delta[2];
-    [east, north, up]
-}
+const COL_BASE: egui::Color32 = egui::Color32::from_rgb(255, 220, 50);
+const COL_FDE: egui::Color32 = egui::Color32::from_rgb(80, 220, 120);
+const COL_FAULT: egui::Color32 = egui::Color32::from_rgb(255, 80, 80);
+const COL_OK: egui::Color32 = egui::Color32::from_rgb(80, 220, 80);
+const COL_SAT: egui::Color32 = egui::Color32::from_rgb(100, 180, 255);
+const COL_EXCLUDED: egui::Color32 = egui::Color32::GRAY;
 
 /// Causal rolling mean over [x, y] plot points. y is averaged over the previous `window` samples.
 fn rolling_mean(pts: &[[f64; 2]], window: usize) -> Vec<[f64; 2]> {
@@ -44,58 +34,15 @@ fn rolling_mean(pts: &[[f64; 2]], window: usize) -> Vec<[f64; 2]> {
         .collect()
 }
 
-// ── Snapshot types ────────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-pub struct SatSnapshot {
-    pub prn: u32,
-    pub elevation_deg: f64,
-    pub azimuth_deg: f64,
-    pub iono_m: f64,
-    pub trop_m: f64,
-}
-
-#[derive(Clone)]
-pub struct RaimSnapshot {
-    pub fault_detected: bool,
-    pub hpl: f64,
-    pub vpl: f64,
-    pub test_statistic: f64,
-    pub threshold: f64,
-    pub excluded_prns: Vec<u32>,   // PRNs of satellites excluded by iterative FDE
-    pub fde_error_m: Option<f64>, // position error of the post-FDE solution
-}
-
-#[derive(Clone)]
-pub struct SimSnapshot {
-    pub gps_time_s: f64,
-    pub satellites: Vec<SatSnapshot>,
-    pub base_error_m: f64,
-    pub base_clock_bias_m: f64,
-    pub raim: Option<RaimSnapshot>,
-    pub error_east_m: f64,  // position error East component (m)
-    pub error_north_m: f64, // position error North component (m)
-    pub fde_error_east_m: Option<f64>,  // FDE-corrected East error (m)
-    pub fde_error_north_m: Option<f64>, // FDE-corrected North error (m)
-}
-
-// ── App struct ────────────────────────────────────────────────────────────────
-
 pub struct GpsApp {
-    nav: rinex::RinexNav,
-    true_pos: [f64; 3],
-    sim_t: f64,
-    sim_speed: f64,
+    engine: SimEngine,
     running: bool,
-    history: VecDeque<SimSnapshot>,
-    latest: Option<SimSnapshot>,
-    rng: rand::rngs::StdRng,
-    // Fault injection: PRN → pseudorange bias (meters)
-    faulted_prns: HashMap<u32, f64>,
-    // Movement
-    movement_enabled: bool,
-    movement_speed_ms: f64,
-    movement_heading_deg: f64,
+    history: VecDeque<(f64, SimFrame)>, // (wall-time seconds, frame) for time-windowed RMS
+    // Fault injection dialog state
+    fault_prn: u32,
+    fault_bias_m: f64,
+    fault_rate_mps: f64,
+    status_msg: Option<String>,
 }
 
 impl GpsApp {
@@ -103,197 +50,134 @@ impl GpsApp {
         let nav =
             rinex::parse("ephemeris/brdc3360.13n").expect("failed to load RINEX navigation file");
         Self {
-            nav,
-            true_pos: [4_177_984.9, 855_793.5, 4_727_443.1],
-            sim_t: 50_400.0,
-            sim_speed: 30.0,
+            engine: SimEngine::new(nav, SimConfig::default(), TRUE_POS, SIM_T, 42),
             running: false,
             history: VecDeque::with_capacity(MAX_HISTORY),
-            latest: None,
-            rng: rand::rngs::StdRng::seed_from_u64(42),
-            faulted_prns: HashMap::new(),
-            movement_enabled: false,
-            movement_speed_ms: 0.0,
-            movement_heading_deg: 0.0,
+            fault_prn: 1,
+            fault_bias_m: 100.0,
+            fault_rate_mps: 1.0,
+            status_msg: None,
         }
     }
 
-    fn tick(&mut self, dt_real: f32) {
-        // ── Receiver movement ────────────────────────────────────────────────
-        // Uses wall-clock dt_real so that physical speed in m/s matches the slider
-        // value regardless of simulation rate.
-        if self.movement_enabled && self.movement_speed_ms > 0.0 {
-            let (lat0, lon0) = ecef_to_latlon(&self.true_pos);
-            let hr = self.movement_heading_deg.to_radians();
-            let vel_east = self.movement_speed_ms * hr.sin();
-            let vel_north = self.movement_speed_ms * hr.cos();
-            // ENU → ECEF via transpose of the ENU rotation matrix
-            let (sl, cl) = (lon0.sin(), lon0.cos());
-            let (sp, cp) = (lat0.sin(), lat0.cos());
-            let vx = -sl * vel_east - sp * cl * vel_north;
-            let vy = cl * vel_east - sp * sl * vel_north;
-            let vz = cp * vel_north;
-            let dt = dt_real as f64;
-            self.true_pos[0] += vx * dt;
-            self.true_pos[1] += vy * dt;
-            self.true_pos[2] += vz * dt;
-        }
-
-        self.sim_t += self.sim_speed * dt_real as f64;
-        // Wrap within one GPS day to stay within ephemeris fit interval
-        self.sim_t %= 86_400.0;
-
-        let elevation_mask = 10.0_f64.to_radians();
-        let phi_u = f64::atan2(
-            self.true_pos[2],
-            (self.true_pos[0].powi(2) + self.true_pos[1].powi(2)).sqrt(),
-        );
-        let lambda_u = f64::atan2(self.true_pos[1], self.true_pos[0]);
-
-        // Best ephemeris per PRN for current sim_t
-        let mut best: HashMap<u32, &rinex::Ephemeris> = HashMap::new();
-        for eph in &self.nav.records {
-            let entry = best.entry(eph.prn).or_insert(eph);
-            if (eph.toe - self.sim_t).abs() < (entry.toe - self.sim_t).abs() {
-                *entry = eph;
-            }
-        }
-
-        let mut measurements: Vec<solver::SatMeasurement> = Vec::new();
-        let mut sat_snapshots: Vec<SatSnapshot> = Vec::new();
-
-        for eph in best.values() {
-            let state = satellite::compute_sat_state(eph, self.sim_t);
-            let elev = errors::elevation_angle(&state.pos, &self.true_pos);
-            if elev < elevation_mask {
-                continue;
-            }
-            let azim = errors::azimuth_angle(&state.pos, &self.true_pos);
-
-            let dx = state.pos[0] - self.true_pos[0];
-            let dy = state.pos[1] - self.true_pos[1];
-            let dz = state.pos[2] - self.true_pos[2];
-            let geo_range = (dx * dx + dy * dy + dz * dz).sqrt();
-
-            // Sagnac correction is intentionally omitted: the solver uses plain geometric range,
-            // so adding it to the synthetic pseudorange creates a systematic mismatch that
-            // the solver absorbs as a consistent eastward position shift.
-            let iono = match &self.nav.klobuchar {
-                Some(kp) => errors::klobuchar_delay(kp, phi_u, lambda_u, elev, 0.0, self.sim_t),
-                None => errors::iono_fallback(elev),
-            };
-            let trop = errors::tropospheric_delay(elev, MUNICH_HEIGHT_M);
-
-            let noise_m = noise::receiver_noise(0.3, &mut self.rng);
-            let mp = noise::multipath(elev, &mut self.rng);
-            let sv_err = noise::sv_clock_orbit(1.5, &mut self.rng);
-            let fault_bias = self.faulted_prns.get(&eph.prn).copied().unwrap_or(0.0);
-            let pseudorange = geo_range + iono + trop + noise_m + mp + sv_err + fault_bias;
-
-            measurements.push(solver::SatMeasurement {
-                pos: state.pos,
-                pseudorange,
-            });
-            sat_snapshots.push(SatSnapshot {
-                prn: eph.prn,
-                elevation_deg: elev.to_degrees(),
-                azimuth_deg: azim.to_degrees(),
-                iono_m: iono,
-                trop_m: trop,
-            });
-        }
-
-        if measurements.len() < 4 {
-            return;
-        }
-
-        let base_sol = match solver::solve(&measurements) {
-            Some(s) => s,
-            None => return,
-        };
-
-        let base_error_m = ((base_sol.position[0] - self.true_pos[0]).powi(2)
-            + (base_sol.position[1] - self.true_pos[1]).powi(2)
-            + (base_sol.position[2] - self.true_pos[2]).powi(2))
-        .sqrt();
-
-        // ENU position error for scatter plot
-        let delta_ecef = [
-            base_sol.position[0] - self.true_pos[0],
-            base_sol.position[1] - self.true_pos[1],
-            base_sol.position[2] - self.true_pos[2],
-        ];
-        let enu = ecef_to_enu(delta_ecef, &self.true_pos);
-
-        let mut raim_snap: Option<RaimSnapshot> = None;
-        let mut fde_error_east_m: Option<f64> = None;
-        let mut fde_error_north_m: Option<f64> = None;
-
-        if let Some(r) = raim::check(&measurements, &base_sol, 2.0, 0.001) {
-            let excluded_prns: Vec<u32> = r.excluded_indices.iter()
-                .map(|&i| sat_snapshots[i].prn)
-                .collect();
-            let fde_error_m = r.fde_solution.as_ref().map(|sol| {
-                ((sol.position[0] - self.true_pos[0]).powi(2)
-                    + (sol.position[1] - self.true_pos[1]).powi(2)
-                    + (sol.position[2] - self.true_pos[2]).powi(2))
-                .sqrt()
-            });
-            if let Some(sol) = &r.fde_solution {
-                let delta_fde = [
-                    sol.position[0] - self.true_pos[0],
-                    sol.position[1] - self.true_pos[1],
-                    sol.position[2] - self.true_pos[2],
-                ];
-                let fde_enu = ecef_to_enu(delta_fde, &self.true_pos);
-                fde_error_east_m = Some(fde_enu[0]);
-                fde_error_north_m = Some(fde_enu[1]);
-            }
-            raim_snap = Some(RaimSnapshot {
-                fault_detected: r.fault_detected,
-                hpl: r.hpl,
-                vpl: r.vpl,
-                test_statistic: r.test_statistic,
-                threshold: r.threshold,
-                excluded_prns,
-                fde_error_m,
-            });
-        }
-
-        let snap = SimSnapshot {
-            gps_time_s: self.sim_t,
-            satellites: sat_snapshots,
-            base_error_m,
-            base_clock_bias_m: base_sol.clock_bias,
-            raim: raim_snap,
-            error_east_m: enu[0],
-            error_north_m: enu[1],
-            fde_error_east_m,
-            fde_error_north_m,
-        };
-
-        if self.history.len() >= MAX_HISTORY {
-            self.history.pop_front();
-        }
-        self.history.push_back(snap);
-        self.latest = self.history.back().cloned();
+    fn reset(&mut self) {
+        self.engine.reset();
+        self.history.clear();
+        self.status_msg = None;
     }
 
-    // ── Position scatter plot ─────────────────────────────────────────────────
+    fn latest(&self) -> Option<&SimFrame> {
+        self.history.back().map(|(_, f)| f)
+    }
+
+    // ── Sky plot ────────────────────────────────────────────────────────────
+
+    fn draw_sky_plot(&self, ui: &mut egui::Ui, frame: Option<&SimFrame>) {
+        let mask_deg = self.engine.config.elevation_mask_deg;
+        Plot::new("sky_plot")
+            .data_aspect(1.0)
+            .show_axes([false, false])
+            .show_grid(false)
+            .show_background(false)
+            .include_x(-1.15)
+            .include_x(1.15)
+            .include_y(-1.15)
+            .include_y(1.15)
+            .legend(Legend::default())
+            .show(ui, |plot_ui| {
+                // Elevation rings (0/30/60°) and azimuth spokes.
+                for el_ring in [0.0_f64, 30.0, 60.0] {
+                    let r = (90.0 - el_ring) / 90.0;
+                    let pts: Vec<[f64; 2]> = (0..=72)
+                        .map(|i| {
+                            let a = i as f64 / 72.0 * TAU;
+                            [r * a.sin(), r * a.cos()]
+                        })
+                        .collect();
+                    plot_ui.line(
+                        Line::new(pts)
+                            .color(egui::Color32::from_gray(70))
+                            .width(0.75),
+                    );
+                }
+                for k in 0..12 {
+                    let a = k as f64 / 12.0 * TAU;
+                    plot_ui.line(
+                        Line::new(vec![[0.0, 0.0], [a.sin(), a.cos()]])
+                            .color(egui::Color32::from_gray(50))
+                            .width(0.5),
+                    );
+                }
+                // Elevation mask circle (dashed).
+                let mr = (90.0 - mask_deg) / 90.0;
+                let mpts: Vec<[f64; 2]> = (0..=72)
+                    .map(|i| {
+                        let a = i as f64 / 72.0 * TAU;
+                        [mr * a.sin(), mr * a.cos()]
+                    })
+                    .collect();
+                plot_ui.line(
+                    Line::new(mpts)
+                        .color(COL_FAULT)
+                        .width(1.0)
+                        .style(LineStyle::Dashed { length: 6.0 })
+                        .name(format!("Mask {:.0}°", mask_deg)),
+                );
+                // Cardinal labels.
+                for (label, x, y) in [("N", 0.0, 1.06), ("E", 1.06, 0.0), ("S", 0.0, -1.06), ("W", -1.06, 0.0)] {
+                    plot_ui.text(
+                        Text::new(PlotPoint::new(x, y), RichText::new(label).color(egui::Color32::GRAY)),
+                    );
+                }
+                // Satellites: polar transform, zenith at center.
+                if let Some(f) = frame {
+                    let mut first = true;
+                    for sat in &f.sats {
+                        let r = (90.0 - sat.elevation_deg) / 90.0;
+                        let az = sat.azimuth_deg.to_radians();
+                        let (x, y) = (r * az.sin(), r * az.cos());
+                        let (color, label) = if sat.excluded {
+                            (COL_EXCLUDED, "Excluded")
+                        } else if sat.fault_bias_m != 0.0 {
+                            (COL_FAULT, "Faulted")
+                        } else {
+                            (COL_SAT, "Tracked")
+                        };
+                        let mut pts = Points::new(vec![[x, y]])
+                            .shape(MarkerShape::Circle)
+                            .radius(6.0)
+                            .color(color);
+                        if first {
+                            pts = pts.name(label);
+                        }
+                        plot_ui.points(pts);
+                        plot_ui.text(
+                            Text::new(
+                                PlotPoint::new(x, y + 0.055),
+                                RichText::new(format!("G{:02}", sat.prn))
+                                    .color(egui::Color32::WHITE)
+                                    .size(10.0),
+                            ),
+                        );
+                        first = false;
+                    }
+                }
+            });
+    }
+
+    // ── Position scatter plot ───────────────────────────────────────────────
 
     fn draw_position_scatter(&self, ui: &mut egui::Ui) {
         let history_pts: Vec<[f64; 2]> = self
             .history
             .iter()
-            .map(|s| [s.error_east_m, s.error_north_m])
+            .map(|(_, s)| [s.error_enu[0], s.error_enu[1]])
             .collect();
 
         let fde_pts: Vec<[f64; 2]> = self
             .history
             .iter()
-            .filter_map(|s| {
-                Some([s.fde_error_east_m?, s.fde_error_north_m?])
-            })
+            .filter_map(|(_, s)| s.fde_enu.map(|e| [e[0], e[1]]))
             .collect();
 
         Plot::new("pos_scatter")
@@ -302,7 +186,6 @@ impl GpsApp {
             .y_axis_label("North error (m)")
             .legend(Legend::default())
             .show(ui, |plot_ui| {
-                // True position: white crosshair at origin
                 plot_ui.points(
                     Points::new(vec![[0.0_f64, 0.0]])
                         .shape(MarkerShape::Cross)
@@ -310,30 +193,28 @@ impl GpsApp {
                         .color(egui::Color32::WHITE)
                         .name("True position"),
                 );
-                // Historical solved positions
                 if !history_pts.is_empty() {
                     plot_ui.points(
-                        Points::new(PlotPoints::new(history_pts))
+                        Points::new(history_pts)
                             .shape(MarkerShape::Circle)
                             .radius(3.0)
-                            .color(egui::Color32::from_rgb(255, 220, 50))
+                            .color(COL_BASE)
                             .name("Base GPS"),
                     );
                 }
-                // FDE-corrected positions
                 if !fde_pts.is_empty() {
                     plot_ui.points(
-                        Points::new(PlotPoints::new(fde_pts))
+                        Points::new(fde_pts)
                             .shape(MarkerShape::Diamond)
                             .radius(4.0)
-                            .color(egui::Color32::from_rgb(80, 220, 120))
+                            .color(COL_FDE)
                             .name("FDE corrected"),
                     );
                 }
             });
     }
 
-    // ── Error time series ─────────────────────────────────────────────────────
+    // ── Error time series ───────────────────────────────────────────────────
 
     fn draw_error_plot(&self, ui: &mut egui::Ui) {
         const SMOOTH_WIN: usize = 30;
@@ -341,17 +222,14 @@ impl GpsApp {
         let base_pts: Vec<[f64; 2]> = self
             .history
             .iter()
-            .map(|s| [s.gps_time_s, s.base_error_m])
+            .map(|(_, s)| [s.gps_time_s, s.error_m])
             .collect();
         let base_smooth = rolling_mean(&base_pts, SMOOTH_WIN);
 
         let fde_pts: Vec<[f64; 2]> = self
             .history
             .iter()
-            .filter_map(|s| {
-                let err = s.raim.as_ref()?.fde_error_m?;
-                Some([s.gps_time_s, err])
-            })
+            .filter_map(|(_, s)| s.fde_error_m.map(|e| [s.gps_time_s, e]))
             .collect();
         let fde_smooth = rolling_mean(&fde_pts, SMOOTH_WIN);
 
@@ -360,56 +238,125 @@ impl GpsApp {
             .y_axis_label("Error (m)")
             .x_axis_label("GPS SOW (s)")
             .show(ui, |plot_ui| {
-                // Raw: thin, semi-transparent
                 plot_ui.line(
-                    Line::new(PlotPoints::new(base_pts))
+                    Line::new(base_pts)
                         .color(egui::Color32::from_rgba_premultiplied(255, 220, 50, 60))
                         .width(1.0),
                 );
-                // Smoothed: bold, appears in legend
                 plot_ui.line(
-                    Line::new(PlotPoints::new(base_smooth))
+                    Line::new(base_smooth)
                         .name("Base GPS")
-                        .color(egui::Color32::from_rgb(255, 220, 50))
+                        .color(COL_BASE)
                         .width(2.5),
                 );
-                // FDE corrected error
                 if !fde_pts.is_empty() {
                     plot_ui.line(
-                        Line::new(PlotPoints::new(fde_smooth))
+                        Line::new(fde_smooth)
                             .name("FDE corrected")
-                            .color(egui::Color32::from_rgb(80, 220, 120))
+                            .color(COL_FDE)
                             .width(2.5),
                     );
                 }
             });
     }
 
-    // ── Satellite table ───────────────────────────────────────────────────────
+    // ── Clock estimate error ────────────────────────────────────────────────
+
+    fn draw_clock_plot(&self, ui: &mut egui::Ui) {
+        let pts: Vec<[f64; 2]> = self
+            .history
+            .iter()
+            .map(|(_, s)| [s.gps_time_s, s.solution.clock_bias - s.receiver_clock_truth_s * C])
+            .collect();
+        if pts.is_empty() {
+            ui.label("No data yet.");
+            return;
+        }
+        Plot::new("clock_plot")
+            .y_axis_label("Clock est err (m)")
+            .x_axis_label("GPS SOW (s)")
+            .show(ui, |plot_ui| {
+                plot_ui.line(Line::new(pts).color(COL_SAT).width(1.5));
+            });
+    }
+
+    // ── Per-satellite bar charts ────────────────────────────────────────────
+
+    fn draw_residual_bars(&self, ui: &mut egui::Ui, frame: &SimFrame) {
+        let prns: Vec<u32> = frame.sats.iter().map(|s| s.prn).collect();
+        let bars: Vec<Bar> = frame
+            .sats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let color = if s.excluded {
+                    COL_EXCLUDED
+                } else if s.fault_bias_m != 0.0 {
+                    COL_FAULT
+                } else {
+                    COL_BASE
+                };
+                Bar::new(i as f64, s.residual_m).width(0.6).fill(color)
+            })
+            .collect();
+
+        Plot::new("residual_bars")
+            .y_axis_label("Residual (m)")
+            .x_axis_formatter(move |mark, _| {
+                let i = mark.value.round() as usize;
+                prns.get(i).map(|p| format!("G{:02}", p)).unwrap_or_default()
+            })
+            .show(ui, |plot_ui| {
+                plot_ui.bar_chart(BarChart::new(bars).name("Post-fit residual"));
+            });
+    }
+
+    fn draw_delay_bars(&self, ui: &mut egui::Ui, frame: &SimFrame) {
+        let prns: Vec<u32> = frame.sats.iter().map(|s| s.prn).collect();
+        let iono: Vec<Bar> = frame
+            .sats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Bar::new(i as f64 - 0.21, s.iono_true_m).width(0.4).fill(COL_SAT))
+            .collect();
+        let trop: Vec<Bar> = frame
+            .sats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Bar::new(i as f64 + 0.21, s.trop_true_m).width(0.4).fill(COL_FDE))
+            .collect();
+
+        Plot::new("delay_bars")
+            .y_axis_label("Delay (m)")
+            .legend(Legend::default())
+            .x_axis_formatter(move |mark, _| {
+                let i = mark.value.round() as usize;
+                prns.get(i).map(|p| format!("G{:02}", p)).unwrap_or_default()
+            })
+            .show(ui, |plot_ui| {
+                plot_ui.bar_chart(BarChart::new(iono).name("Iono (true)"));
+                plot_ui.bar_chart(BarChart::new(trop).name("Trop (true)"));
+            });
+    }
+
+    // ── Satellite table ─────────────────────────────────────────────────────
 
     fn draw_sat_table(&mut self, ui: &mut egui::Ui) {
-        // Clone so we can mutably borrow self.faulted_prns inside the loop.
-        let sats: Vec<SatSnapshot> = self
-            .latest
-            .as_ref()
-            .map(|s| {
-                let mut v = s.satellites.clone();
-                v.sort_by(|a, b| b.elevation_deg.partial_cmp(&a.elevation_deg).unwrap());
-                v
-            })
-            .unwrap_or_default();
+        let sats = self.latest().map(|f| f.sats.clone()).unwrap_or_default();
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
             egui::Grid::new("sat_table")
-                .num_columns(6)
+                .num_columns(8)
                 .striped(true)
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.strong("PRN");
-                    ui.strong("Elevation (°)");
-                    ui.strong("Azimuth (°)");
-                    ui.strong("Iono (m)");
-                    ui.strong("Trop (m)");
+                    ui.strong("El (°)");
+                    ui.strong("Az (°)");
+                    ui.strong("Iono T/M (m)");
+                    ui.strong("Trop T/M (m)");
+                    ui.strong("Resid (m)");
+                    ui.strong("Status");
                     ui.strong("Fault");
                     ui.end_row();
 
@@ -418,30 +365,35 @@ impl GpsApp {
                         ui.end_row();
                     }
                     for sat in &sats {
-                        let faulted = self.faulted_prns.contains_key(&sat.prn);
-                        let prn_label =
-                            RichText::new(format!("G{:02}", sat.prn)).color(if faulted {
-                                egui::Color32::from_rgb(255, 80, 80)
-                            } else {
-                                egui::Color32::WHITE
-                            });
-                        ui.label(prn_label);
+                        let faulted = sat.fault_bias_m != 0.0 || self.engine.faults.contains_key(&sat.prn);
+                        let color = if sat.excluded {
+                            COL_EXCLUDED
+                        } else if faulted {
+                            COL_FAULT
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        ui.label(RichText::new(format!("G{:02}", sat.prn)).color(color));
                         ui.label(format!("{:.1}", sat.elevation_deg));
                         ui.label(format!("{:.1}", sat.azimuth_deg));
-                        ui.label(format!("{:.2}", sat.iono_m));
-                        ui.label(format!("{:.2}", sat.trop_m));
+                        ui.label(format!("{:.2} / {:.2}", sat.iono_true_m, sat.iono_model_m));
+                        ui.label(format!("{:.2} / {:.2}", sat.trop_true_m, sat.trop_model_m));
+                        ui.label(format!("{:+.2}", sat.residual_m));
+                        ui.label(if sat.excluded {
+                            RichText::new("EXCLUDED").color(COL_EXCLUDED)
+                        } else if faulted {
+                            RichText::new("FAULTED").color(COL_FAULT)
+                        } else {
+                            RichText::new("ok").color(egui::Color32::DARK_GRAY)
+                        });
                         if faulted {
-                            if ui
-                                .button(
-                                    RichText::new("Clear")
-                                        .color(egui::Color32::from_rgb(255, 80, 80)),
-                                )
-                                .clicked()
-                            {
-                                self.faulted_prns.remove(&sat.prn);
+                            if ui.button(RichText::new("Clear").color(COL_FAULT)).clicked() {
+                                self.engine.faults.remove(&sat.prn);
                             }
                         } else if ui.button("+100 m").clicked() {
-                            self.faulted_prns.insert(sat.prn, 100.0);
+                            self.engine
+                                .faults
+                                .insert(sat.prn, Fault::Step { bias_m: 100.0 });
                         }
                         ui.end_row();
                     }
@@ -449,66 +401,266 @@ impl GpsApp {
         });
     }
 
-    // ── Integrity panel ───────────────────────────────────────────────────────
+    // ── Integrity panel ─────────────────────────────────────────────────────
 
-    fn draw_integrity_panel(&self, ui: &mut egui::Ui) {
-        let snap = match &self.latest {
-            Some(s) => s,
+    fn draw_integrity_panel(&self, ui: &mut egui::Ui, now: f64) {
+        let frame = match self.latest() {
+            Some(f) => f,
             None => {
-                ui.label("No data yet — press Run.");
+                ui.label("No data yet — press Run (Space).");
                 return;
             }
         };
+        let sol = &frame.solution;
 
-        ui.heading("RAIM");
-        ui.separator();
-        match &snap.raim {
-            Some(r) => {
-                let (status, color) = if r.fault_detected {
-                    ("FAULT DETECTED", egui::Color32::from_rgb(255, 80, 80))
-                } else {
-                    ("OK", egui::Color32::from_rgb(80, 220, 80))
-                };
-                ui.colored_label(color, RichText::new(status).strong());
-                ui.label(format!("HPL: {:.1} m", r.hpl));
-                ui.label(format!("VPL: {:.1} m", r.vpl));
-                ui.label(format!("SS: {:.2} / {:.2}", r.test_statistic, r.threshold));
-                if !r.excluded_prns.is_empty() {
-                    let labels: Vec<String> = r.excluded_prns.iter()
-                        .map(|p| format!("G{:02}", p))
+        ui.horizontal(|ui| {
+            ui.heading("RAIM");
+            ui.separator();
+            match &frame.raim {
+                Some(r) => {
+                    let (status, color) = if r.fault_detected {
+                        ("FAULT DETECTED", COL_FAULT)
+                    } else {
+                        ("OK", COL_OK)
+                    };
+                    ui.colored_label(color, RichText::new(status).strong());
+                    ui.separator();
+                    ui.label(format!("SS: {:.2} / {:.2}", r.test_statistic, r.threshold));
+                    ui.separator();
+                    ui.label(format!("HPL: {:.1} m", r.hpl));
+                    ui.separator();
+                    ui.label(format!("VPL: {:.1} m", r.vpl));
+                    let excluded: Vec<String> = frame
+                        .sats
+                        .iter()
+                        .filter(|s| s.excluded)
+                        .map(|s| format!("G{:02}", s.prn))
                         .collect();
-                    ui.label(format!("Excluded: {}", labels.join(", ")));
+                    if !excluded.is_empty() {
+                        ui.separator();
+                        ui.label(format!("Excluded: {}", excluded.join(", ")));
+                    }
+                    if let Some(err) = frame.fde_error_m {
+                        ui.separator();
+                        ui.colored_label(COL_FDE, format!("Post-FDE error: {:.2} m", err));
+                    } else if r.fault_detected {
+                        ui.separator();
+                        ui.colored_label(COL_FAULT, "⚠ could not isolate — fix untrusted");
+                    }
                 }
-                if let Some(err) = r.fde_error_m {
-                    ui.label(format!("Post-FDE error: {:.2} m", err));
+                None => {
+                    ui.label("< 5 satellites — integrity unavailable");
                 }
             }
-            None => {
-                ui.label("< 5 satellites");
-            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "DOP: G {:.2}  P {:.2}  H {:.2}  V {:.2}",
+                sol.gdop, sol.pdop, sol.hdop, sol.vdop
+            ));
+            ui.separator();
+            ui.label(format!(
+                "Clock: est {:+.1} m / true {:+.1} m (err {:+.2} m)",
+                sol.clock_bias,
+                frame.receiver_clock_truth_s * C,
+                sol.clock_bias - frame.receiver_clock_truth_s * C
+            ));
+        });
+        if let Some(v) = frame.vel_enu {
+            ui.horizontal(|ui| {
+                ui.label(format!("Velocity ENU: E {:+.2}  N {:+.2}  U {:+.2} m/s", v[0], v[1], v[2]));
+            });
+        }
+        if let Some((r3, rh, rv)) = self.accuracy_rms(now, 30.0) {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Accuracy (30 s RMS): 3D {:.2} m · H {:.2} m · V {:.2} m",
+                    r3, rh, rv
+                ));
+            });
         }
     }
 
-    // ── Control bar ───────────────────────────────────────────────────────────
+    // ── Settings panel ──────────────────────────────────────────────────────
 
-    fn draw_controls(&mut self, ui: &mut egui::Ui) {
-        let avg_n = self.history.len().min(30);
-        let avg_base_error = if avg_n > 0 {
-            self.history
-                .iter()
-                .rev()
-                .take(avg_n)
-                .map(|s| s.base_error_m)
-                .sum::<f64>()
-                / avg_n as f64
-        } else {
-            0.0
-        };
-        let snap_info = self
-            .latest
-            .as_ref()
-            .map(|s| (s.satellites.len(), avg_base_error, s.base_clock_bias_m));
+    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let cfg = &mut self.engine.config;
 
+            ui.heading("Models & Corrections");
+            ui.checkbox(&mut cfg.apply_corrections, "Iono/trop corrections")
+                .on_hover_text("Apply Klobuchar + Saastamoinen model corrections like a real receiver");
+            ui.checkbox(&mut cfg.multipath_enabled, "Multipath");
+            ui.horizontal(|ui| {
+                ui.label("Multipath τ:");
+                ui.add(egui::Slider::new(&mut cfg.multipath_tau_s, 0.0..=300.0).suffix(" s"))
+                    .on_hover_text("Correlation time; 0 = white noise");
+            });
+            ui.checkbox(&mut cfg.receiver_clock, "Receiver clock (offset + drift)");
+            ui.horizontal(|ui| {
+                ui.label("Elevation mask:");
+                ui.add(egui::Slider::new(&mut cfg.elevation_mask_deg, 0.0..=30.0).suffix("°"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Humidity (truth):");
+                ui.add(egui::Slider::new(&mut cfg.humidity, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)))
+                    .on_hover_text("Actual humidity for the trop truth; the model always assumes 50%");
+            });
+            ui.horizontal(|ui| {
+                ui.label("σ thermal:");
+                ui.add(egui::Slider::new(&mut cfg.sigma_thermal, 0.0..=2.0).suffix(" m"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("σ SV clock/orbit:");
+                ui.add(egui::Slider::new(&mut cfg.sigma_sv, 0.0..=5.0).suffix(" m"));
+            });
+
+            ui.separator();
+            ui.heading("RAIM");
+            ui.horizontal(|ui| {
+                ui.label("σ UERE:");
+                ui.add(egui::Slider::new(&mut cfg.sigma_uere, 0.5..=10.0).suffix(" m"));
+            });
+            egui::ComboBox::from_label("False-alarm prob.")
+                .selected_text(format!("{:.0e}", cfg.p_fa))
+                .show_ui(ui, |ui| {
+                    for p in [1e-3_f64, 1e-4, 1e-5] {
+                        ui.selectable_value(&mut cfg.p_fa, p, format!("{:.0e}", p));
+                    }
+                });
+
+            ui.separator();
+            ui.heading("Movement");
+            ui.checkbox(&mut cfg.movement_enabled, "Enabled");
+            ui.horizontal(|ui| {
+                ui.label("Speed:");
+                ui.add(egui::Slider::new(&mut cfg.movement_speed_ms, 0.0..=50.0).suffix(" m/s"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Heading:");
+                ui.add(egui::Slider::new(&mut cfg.movement_heading_deg, 0.0..=360.0).suffix("°"));
+            });
+
+            ui.separator();
+            ui.heading("Fault Injection");
+            ui.horizontal(|ui| {
+                ui.label("PRN:");
+                ui.add(egui::DragValue::new(&mut self.fault_prn).range(1..=32).prefix("G"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bias:");
+                ui.add(egui::DragValue::new(&mut self.fault_bias_m).range(-1000.0..=1000.0).suffix(" m"));
+                if ui.button("Add step").clicked() {
+                    self.engine.faults.insert(
+                        self.fault_prn,
+                        Fault::Step { bias_m: self.fault_bias_m },
+                    );
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Rate:");
+                ui.add(egui::DragValue::new(&mut self.fault_rate_mps).range(0.05..=20.0).suffix(" m/s"));
+                if ui.button("Add ramp").clicked() {
+                    self.engine.faults.insert(
+                        self.fault_prn,
+                        Fault::Ramp {
+                            bias0_m: 0.0,
+                            rate_mps: self.fault_rate_mps,
+                            start_s: self.engine.sim_time(),
+                        },
+                    );
+                }
+            });
+            let active: Vec<(u32, Fault)> =
+                self.engine.faults.iter().map(|(k, v)| (*k, *v)).collect();
+            for (prn, fault) in active {
+                ui.horizontal(|ui| {
+                    let desc = match fault {
+                        Fault::Step { bias_m } => format!("G{:02}: step {:+.0} m", prn, bias_m),
+                        Fault::Ramp { rate_mps, start_s, .. } => {
+                            format!("G{:02}: ramp {:+.1} m/s @ {:.0}s", prn, rate_mps, start_s)
+                        }
+                    };
+                    ui.colored_label(COL_FAULT, desc);
+                    if ui.button("✕").clicked() {
+                        self.engine.faults.remove(&prn);
+                    }
+                });
+            }
+            if !self.engine.faults.is_empty() && ui.button("Clear all faults").clicked() {
+                self.engine.faults.clear();
+            }
+
+            ui.separator();
+            ui.heading("Receiver");
+            let geo = geodesy::ecef_to_geodetic(&self.engine.true_pos);
+            ui.label(format!("Lat: {:.5}° N", geo.lat.to_degrees()));
+            ui.label(format!("Lon: {:.5}° E", geo.lon.to_degrees()));
+            ui.label(format!("Height: {:.1} m", geo.height));
+            ui.label(format!(
+                "Clock truth: {:+.1} m",
+                self.engine.receiver_clock_truth_s() * C
+            ));
+
+            ui.separator();
+            if ui.button("💾 Export history to CSV").clicked() {
+                self.status_msg = Some(match self.export_csv() {
+                    Ok(msg) => msg,
+                    Err(e) => format!("Export failed: {}", e),
+                });
+            }
+            if let Some(msg) = &self.status_msg {
+                ui.label(msg);
+            }
+        });
+    }
+
+    fn export_csv(&self) -> std::io::Result<String> {
+        let mut out = String::from(
+            "gps_sow,err_east_m,err_north_m,err_up_m,err_3d_m,gdop,pdop,hdop,vdop,hpl_m,vpl_m,fde_err_m\n",
+        );
+        for (_, f) in &self.history {
+            let s = &f.solution;
+            let (hpl, vpl) = f.raim.as_ref().map(|r| (r.hpl, r.vpl)).unwrap_or((f64::NAN, f64::NAN));
+            let fde = f.fde_error_m.unwrap_or(f64::NAN);
+            out.push_str(&format!(
+                "{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3}\n",
+                f.gps_time_s, f.error_enu[0], f.error_enu[1], f.error_enu[2], f.error_m,
+                s.gdop, s.pdop, s.hdop, s.vdop, hpl, vpl, fde
+            ));
+        }
+        let path = "gps_sim_export.csv";
+        std::fs::write(path, &out)?;
+        Ok(format!("Wrote {} ({} rows)", path, self.history.len()))
+    }
+
+    // ── Control bar ─────────────────────────────────────────────────────────
+
+    fn accuracy_rms(&self, now: f64, window_s: f64) -> Option<(f64, f64, f64)> {
+        let mut n = 0usize;
+        let mut s3 = 0.0f64;
+        let mut sh = 0.0f64;
+        let mut sv = 0.0f64;
+        for (t, f) in self.history.iter().rev() {
+            if now - t > window_s {
+                break;
+            }
+            n += 1;
+            s3 += f.error_m.powi(2);
+            let h = f.error_enu[0].powi(2) + f.error_enu[1].powi(2);
+            sh += h;
+            sv += f.error_enu[2].powi(2);
+        }
+        (n >= 2).then(|| {
+            (
+                (s3 / n as f64).sqrt(),
+                (sh / n as f64).sqrt(),
+                (sv / n as f64).sqrt(),
+            )
+        })
+    }
+
+    fn draw_controls(&mut self, ui: &mut egui::Ui, now: f64) {
         let btn_label = if self.running { "⏸ Pause" } else { "▶ Run" };
         if ui.button(btn_label).clicked() {
             self.running = !self.running;
@@ -517,7 +669,7 @@ impl GpsApp {
         ui.separator();
         ui.label("Speed:");
         ui.add(
-            egui::Slider::new(&mut self.sim_speed, 1.0..=3600.0)
+            egui::Slider::new(&mut self.engine.config.sim_speed, 1.0..=3600.0)
                 .logarithmic(true)
                 .suffix(" GPS-s/s")
                 .text(""),
@@ -525,29 +677,42 @@ impl GpsApp {
         ui.separator();
 
         if ui.button("↺ Reset").clicked() {
-            self.sim_t = 50_400.0;
-            self.true_pos = [4_177_984.9, 855_793.5, 4_727_443.1];
-            self.history.clear();
-            self.latest = None;
-            self.rng = rand::rngs::StdRng::seed_from_u64(42);
-            self.faulted_prns.clear();
+            self.reset();
         }
 
         ui.separator();
         ui.label(format!(
-            "GPS SOW: {:.1} s  ({:.4} h)",
-            self.sim_t,
-            self.sim_t / 3600.0
+            "GPS SOW: {:.1} s ({:.2} h)",
+            self.engine.sim_time(),
+            self.engine.sim_time() / 3600.0
         ));
 
-        if let Some((sats, err, bias)) = snap_info {
+        if let Some(f) = self.latest() {
             ui.separator();
-            ui.label(format!("Sats: {}", sats));
+            ui.label(format!("Sats: {}", f.sats.len()));
             ui.separator();
-            ui.label(format!("Base error: {:.2} m (30s avg)", err));
+            ui.label(format!("Now: {:.2} m", f.error_m));
+            if let Some((r3, _, _)) = self.accuracy_rms(now, 30.0) {
+                ui.label(format!("RMS(30s): {:.2} m", r3));
+            }
+            if let Some(s) = f.speed_mps {
+                let kmh = s * 3.6;
+                if self.engine.config.movement_enabled {
+                    ui.label(format!("Speed: {:.1} m/s ({:.0} km/h)  true {:.1} m/s",
+                        s, kmh, self.engine.config.movement_speed_ms));
+                } else {
+                    ui.label(format!("Speed: {:.1} m/s ({:.0} km/h)", s, kmh));
+                }
+            }
             ui.separator();
-            ui.label(format!("Clock bias: {:.3} m", bias));
+            ui.label(format!("GDOP: {:.2}", f.solution.gdop));
+            if !self.engine.faults.is_empty() {
+                ui.separator();
+                ui.colored_label(COL_FAULT, format!("⚠ {} fault(s)", self.engine.faults.len()));
+            }
         }
+        ui.separator();
+        ui.label(RichText::new("Space: run/pause · R: reset").color(egui::Color32::DARK_GRAY).size(10.0));
     }
 }
 
@@ -555,49 +720,96 @@ impl GpsApp {
 
 impl eframe::App for GpsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keyboard shortcuts (ignored while typing in a text field).
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                self.running = !self.running;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                self.reset();
+            }
+        }
+
+        let now = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.unstable_dt).min(0.1);
         if self.running {
-            self.tick(dt);
+            if let Some(frame) = self.engine.tick(dt as f64) {
+                if self.history.len() >= MAX_HISTORY {
+                    self.history.pop_front();
+                }
+                self.history.push_back((now, frame));
+            }
         }
+        let latest = self.latest().cloned();
 
         // ── Control bar ──────────────────────────────────────────────────────
         egui::TopBottomPanel::top("controls")
             .min_height(32.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    self.draw_controls(ui);
-                });
+                ui.horizontal_wrapped(|ui| self.draw_controls(ui, now));
             });
 
         // ── Satellite table ──────────────────────────────────────────────────
         egui::TopBottomPanel::bottom("sat_table")
             .resizable(true)
             .min_height(80.0)
-            .default_height(160.0)
+            .default_height(150.0)
             .show(ctx, |ui| {
                 ui.heading("Satellites");
                 self.draw_sat_table(ui);
             });
 
-        // ── Left panel: position scatter ─────────────────────────────────────
+        // ── Right panel: settings ────────────────────────────────────────────
+        egui::SidePanel::right("settings")
+            .resizable(true)
+            .default_width(250.0)
+            .min_width(200.0)
+            .show(ctx, |ui| self.draw_settings(ui));
+
+        // ── Left panel: sky plot + scatter ───────────────────────────────────
         egui::SidePanel::left("left_panel")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(200.0)
+            .default_width(360.0)
+            .min_width(240.0)
             .show(ctx, |ui| {
+                let h = ui.available_height();
+                ui.allocate_ui(egui::vec2(ui.available_width(), h * 0.52), |ui| {
+                    ui.heading("Sky Plot");
+                    self.draw_sky_plot(ui, latest.as_ref());
+                });
+                ui.separator();
                 ui.heading("Position Scatter");
                 self.draw_position_scatter(ui);
             });
 
-        // ── Central: error chart + RAIM ───────────────────────────────────────
+        // ── Central: error chart + bars + integrity ──────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
-            let available_h = ui.available_height();
-            ui.allocate_ui(egui::vec2(ui.available_width(), available_h * 0.70), |ui| {
+            let h = ui.available_height();
+            ui.allocate_ui(egui::vec2(ui.available_width(), h * 0.42), |ui| {
                 ui.heading("Position Error Over Time");
                 self.draw_error_plot(ui);
             });
+            ui.allocate_ui(egui::vec2(ui.available_width(), h * 0.30), |ui| {
+                ui.columns(2, |cols| {
+                    cols[0].heading("Pseudorange Residuals");
+                    if let Some(f) = &latest {
+                        self.draw_residual_bars(&mut cols[0], f);
+                    } else {
+                        cols[0].label("No data yet.");
+                    }
+                    cols[1].heading("Ionosphere / Troposphere Delays");
+                    if let Some(f) = &latest {
+                        self.draw_delay_bars(&mut cols[1], f);
+                    } else {
+                        cols[1].label("No data yet.");
+                    }
+                });
+            });
             ui.separator();
-            self.draw_integrity_panel(ui);
+            self.draw_integrity_panel(ui, now);
+            ui.separator();
+            ui.heading("Receiver Clock Estimate Error");
+            self.draw_clock_plot(ui);
         });
 
         ctx.request_repaint();

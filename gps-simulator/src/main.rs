@@ -1,12 +1,12 @@
 mod ui;
 
-use std::collections::HashMap;
-use rand::SeedableRng;
-use gps_core::{errors, noise, raim, rinex, satellite, solver};
+use gps_core::engine::{Fault, SimConfig, SimEngine};
+use gps_core::rinex;
 use gps_core::satellite::C;
 
-/// Munich receiver height above sea level (meters).
-const MUNICH_HEIGHT_M: f64 = 520.0;
+/// "Munich" receiver position used throughout the project.
+const TRUE_POS: [f64; 3] = [4_177_984.9, 855_793.5, 4_727_443.1];
+const SIM_T: f64 = 50_400.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -20,7 +20,7 @@ fn main() {
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 900.0])
+            .with_inner_size([1500.0, 950.0])
             .with_title("GPS Simulator — Live Visualization"),
         ..Default::default()
     };
@@ -28,131 +28,130 @@ fn run_gui() {
         "GPS Simulator",
         options,
         Box::new(|cc| Ok(Box::new(ui::GpsApp::new(cc)))),
-    ).unwrap();
+    )
+    .unwrap();
+}
+
+fn print_frame(label: &str, frame: &gps_core::engine::SimFrame) {
+    let sol = &frame.solution;
+    println!("--- {} ---", label);
+    println!(
+        "  Position error: {:.2} m  (E {:+.2}, N {:+.2}, U {:+.2})",
+        frame.error_m, frame.error_enu[0], frame.error_enu[1], frame.error_enu[2]
+    );
+    println!(
+        "  DOPs: G {:.2}  P {:.2}  H {:.2}  V {:.2}   |   iterations: {}",
+        sol.gdop, sol.pdop, sol.hdop, sol.vdop, sol.iterations
+    );
+    println!(
+        "  Clock bias est: {:+.1} m ({:+.2} µs)   truth: {:+.1} m",
+        sol.clock_bias,
+        sol.clock_bias / C * 1e6,
+        frame.receiver_clock_truth_s * C
+    );
+    if let Some(s) = frame.speed_mps {
+        print!("  Speed: {:.2} m/s ({:.1} km/h)", s, s * 3.6);
+        if let Some(v) = frame.vel_enu {
+            println!("   ENU: E {:+.2} N {:+.2} U {:+.2} m/s", v[0], v[1], v[2]);
+        } else {
+            println!();
+        }
+    }
+    match &frame.raim {
+        Some(r) => println!(
+            "  RAIM: {}  SS {:.2} / {:.2}   HPL {:.1} m  VPL {:.1} m",
+            if r.fault_detected { "FAULT DETECTED" } else { "OK" },
+            r.test_statistic,
+            r.threshold,
+            r.hpl,
+            r.vpl
+        ),
+        None => println!("  RAIM: unavailable (< 5 satellites)"),
+    }
 }
 
 fn run_cli() {
-    // ── Load ephemeris ───────────────────────────────────────────────────────
-    let nav = rinex::parse("ephemeris/brdc3360.13n")
-        .expect("failed to load RINEX navigation file");
-    println!("Loaded {} ephemeris records ({} unique PRNs)",
+    let nav = rinex::parse("ephemeris/brdc3360.13n").expect("failed to load RINEX navigation file");
+    println!(
+        "Loaded {} ephemeris records ({} unique PRNs)",
         nav.records.len(),
-        nav.records.iter().map(|r| r.prn).collect::<std::collections::HashSet<_>>().len()
+        nav.records
+            .iter()
+            .map(|r| r.prn)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
+    let geo = gps_core::geodesy::ecef_to_geodetic(&TRUE_POS);
+    println!(
+        "Receiver: {:.4}° N, {:.4}° E, {:.0} m (ellipsoid)   |   GPS SOW {:.0} s",
+        geo.lat.to_degrees(),
+        geo.lon.to_degrees(),
+        geo.height,
+        SIM_T
     );
 
-    // ── Simulation parameters ────────────────────────────────────────────────
-    let true_pos: [f64; 3] = [4_177_984.9, 855_793.5, 4_727_443.1];
-    let sim_t: f64 = 50_400.0;
-    let elevation_mask: f64 = 10.0_f64.to_radians();
+    let mut eng = SimEngine::new(nav, SimConfig::default(), TRUE_POS, SIM_T, 42);
 
-    // Seeded RNG for reproducible stochastic errors
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-
-    // ── Select best ephemeris per PRN ────────────────────────────────────────
-    let mut best: HashMap<u32, &rinex::Ephemeris> = HashMap::new();
-    for eph in &nav.records {
-        let entry = best.entry(eph.prn).or_insert(eph);
-        if (eph.toe - sim_t).abs() < (entry.toe - sim_t).abs() {
-            *entry = eph;
-        }
-    }
-
-    // ── Compute satellite states and generate synthetic pseudoranges ──────────
-    let mut measurements: Vec<solver::SatMeasurement> = Vec::new();
-
-    let phi_u = f64::atan2(true_pos[2], (true_pos[0].powi(2) + true_pos[1].powi(2)).sqrt());
-    let lambda_u = f64::atan2(true_pos[1], true_pos[0]);
-
-    for eph in best.values() {
-        let state = satellite::compute_sat_state(eph, sim_t);
-        let elev = errors::elevation_angle(&state.pos, &true_pos);
-        if elev < elevation_mask {
-            continue;
-        }
-
-        let dx = state.pos[0] - true_pos[0];
-        let dy = state.pos[1] - true_pos[1];
-        let dz = state.pos[2] - true_pos[2];
-        let geo_range = (dx * dx + dy * dy + dz * dz).sqrt();
-
-        let iono = match &nav.klobuchar {
-            Some(kp) => errors::klobuchar_delay(kp, phi_u, lambda_u, elev, 0.0, sim_t),
-            None     => errors::iono_fallback(elev),
-        };
-        let trop = errors::tropospheric_delay(elev, MUNICH_HEIGHT_M);
-
-        let noise_m  = noise::receiver_noise(0.3, &mut rng);
-        let mp       = noise::multipath(elev, &mut rng);
-        let sv_err   = noise::sv_clock_orbit(1.5, &mut rng);
-
-        let pseudorange = geo_range + iono + trop + noise_m + mp + sv_err;
-
-        measurements.push(solver::SatMeasurement {
-            pos: state.pos,
-            pseudorange,
-        });
-    }
-
-    println!("Visible satellites (elevation > 10°): {}", measurements.len());
-
-    if measurements.len() < 4 {
-        eprintln!("Need at least 4 visible satellites. Got {}.", measurements.len());
-        return;
-    }
-
-    // ── Base GPS solution ────────────────────────────────────────────────────
-    let base_sol = match solver::solve(&measurements) {
-        Some(s) => s,
-        None => { eprintln!("Solver failed to converge."); return; }
-    };
-
-    let base_err = ((base_sol.position[0]-true_pos[0]).powi(2)
-                   +(base_sol.position[1]-true_pos[1]).powi(2)
-                   +(base_sol.position[2]-true_pos[2]).powi(2)).sqrt();
-
+    // ── Snapshot with iono/trop corrections ─────────────────────────────────
     println!();
-    println!("=== Base GPS Solution ===");
-    println!("  Satellites: {}  |  Iterations: {}  |  Error: {:.2} m  |  Clock bias: {:.4} m",
-        measurements.len(), base_sol.iterations, base_err, base_sol.clock_bias);
-
-    // ── RAIM ─────────────────────────────────────────────────────────────────
+    let frame_on = eng.snapshot().expect("no solution");
+    println!(
+        "Visible satellites (elevation > {:.0}°): {}",
+        eng.config.elevation_mask_deg,
+        frame_on.sats.len()
+    );
     println!();
-    println!("=== RAIM Integrity (σ_uere=2.0 m, p_fa=0.001) ===");
-
-    if let Some(r) = raim::check(&measurements, &base_sol, 2.0, 0.001) {
-        println!("  DOF: {}  |  SS: {:.2}  |  Threshold: {:.2}",
-            measurements.len() - 4, r.test_statistic, r.threshold);
-        println!("  Fault detected: {}  |  HPL: {:.1} m  |  VPL: {:.1} m",
-            if r.fault_detected { "YES" } else { "NO" }, r.hpl, r.vpl);
-    } else {
-        println!("  (Not enough satellites for RAIM check)");
+    println!(
+        "  {:>4} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} {:>8}",
+        "PRN", "El (°)", "Az (°)", "Iono T", "Iono M", "Trop T", "Trop M", "Resid"
+    );
+    for s in &frame_on.sats {
+        println!(
+            "  G{:02} {:7.1} {:7.1} {:9.2} {:9.2} {:9.2} {:9.2} {:+8.3}",
+            s.prn,
+            s.elevation_deg,
+            s.azimuth_deg,
+            s.iono_true_m,
+            s.iono_model_m,
+            s.trop_true_m,
+            s.trop_model_m,
+            s.residual_m
+        );
     }
-
-    // Fault injection demo: +100 m on satellite 0
     println!();
-    println!("  [Fault injection demo: +100 m on satellite 0]");
-    let mut faulted: Vec<solver::SatMeasurement> = measurements.to_vec();
-    faulted[0].pseudorange += 100.0;
+    print_frame("Iono/trop corrections ON", &frame_on);
 
-    if let Some(fault_sol) = solver::solve(&faulted) {
-        if let Some(r) = raim::check(&faulted, &fault_sol, 2.0, 0.001) {
-            let excl = if r.excluded_indices.is_empty() {
-                "none".to_string()
-            } else {
-                r.excluded_indices.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
-            };
-            println!("  Fault detected: {}  |  Excluded: sat[{}]",
-                if r.fault_detected { "YES" } else { "NO" }, excl);
-            if let Some(fde) = r.fde_solution {
-                let fde_err = ((fde.position[0]-true_pos[0]).powi(2)
-                              +(fde.position[1]-true_pos[1]).powi(2)
-                              +(fde.position[2]-true_pos[2]).powi(2)).sqrt();
-                println!("  Post-FDE error: {:.2} m  (recovered)", fde_err);
-            }
-        }
+    // ── Same epoch, corrections off (reseeded → identical noise draws) ──────
+    println!();
+    eng.config.apply_corrections = false;
+    eng.reseed();
+    let frame_off = eng.snapshot().expect("no solution");
+    print_frame("Iono/trop corrections OFF", &frame_off);
+    println!(
+        "  → Corrections improve the fix by {:.1}% ({:.2} m → {:.2} m)",
+        100.0 * (1.0 - frame_on.error_m / frame_off.error_m),
+        frame_off.error_m,
+        frame_on.error_m
+    );
+
+    // ── Fault injection demo: +100 m step on the first visible satellite ────
+    println!();
+    eng.config.apply_corrections = true;
+    eng.reseed();
+    let prn = eng.snapshot().expect("no solution").sats[0].prn;
+    eng.reseed();
+    eng.faults.insert(prn, Fault::Step { bias_m: 100.0 });
+    let frame_f = eng.snapshot().expect("no solution");
+    println!("=== Fault injection: +100 m step on G{:02} ===", prn);
+    print_frame("Faulted measurements", &frame_f);
+    let excluded: Vec<String> = frame_f
+        .sats
+        .iter()
+        .filter(|s| s.excluded)
+        .map(|s| format!("G{:02}", s.prn))
+        .collect();
+    println!("  Excluded by FDE: {}", if excluded.is_empty() { "none".into() } else { excluded.join(", ") });
+    if let Some(e) = frame_f.fde_error_m {
+        println!("  Post-FDE error: {:.2} m  (recovered)", e);
     }
-
-    println!();
-    println!("Receiver clock bias (base): {:.4} m  ({:.3} ns)",
-        base_sol.clock_bias, base_sol.clock_bias / C * 1e9);
 }

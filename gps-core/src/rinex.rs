@@ -40,7 +40,7 @@ pub struct KlobucharParams {
 ///     cic: 0.0, omega0: 0.0, cis: 0.0,
 ///     i0: 0.95, crc: 0.0, omega: 0.0,
 ///     omega_dot: -8.0e-9, idot: 0.0,
-///     gps_week: 1800.0, tgd: 0.0,
+///     gps_week: 1800, tgd: 0.0,
 /// };
 /// ```
 pub struct Ephemeris {
@@ -89,7 +89,7 @@ pub struct Ephemeris {
     /// Rate of inclination di/dt (radians/second).
     pub idot: f64,
     /// GPS week number (continuous, not modulo 1024).
-    pub gps_week: f64,
+    pub gps_week: u32,
     /// Group delay differential T_GD (seconds). Correct L1 pseudoranges by subtracting T_GD × c.
     pub tgd: f64,
 }
@@ -265,7 +265,7 @@ pub fn parse<P: AsRef<std::path::Path>>(path: P) -> Result<RinexNav, std::io::Er
             omega: l5[2],
             omega_dot: l5[3],
             idot: l6[0],
-            gps_week: l6[2],
+            gps_week: l6[2] as u32,
             tgd: l7[2],
         });
 
@@ -321,7 +321,7 @@ mod tests {
     fn gps_week_field() {
         let nav = load();
         let g29 = nav.records.iter().find(|r| r.prn == 29).unwrap();
-        assert!((g29.gps_week - 1769.0).abs() < 0.5, "gps_week = {}", g29.gps_week);
+        assert_eq!(g29.gps_week, 1769);
     }
 
     #[test]

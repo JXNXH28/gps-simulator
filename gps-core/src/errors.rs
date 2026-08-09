@@ -1,22 +1,26 @@
 //! Delay and geometry models for GPS pseudoranges.
 //!
 //! Covers Klobuchar ionosphere, Saastamoinen troposphere, Sagnac effect,
-//! relativistic clock correction, and elevation/azimuth helpers.
+//! relativistic clock correction, and elevation/azimuth helpers. Elevation and
+//! azimuth are computed against the local *geodetic* horizon (see
+//! [`crate::geodesy`]).
 
+use crate::geodesy;
 use crate::rinex::KlobucharParams;
 use crate::satellite::{C, OMEGA_E};
 use std::f64::consts::PI;
 
-/// Elevation angle of a satellite above the receiver's local horizontal plane.
+/// Elevation angle of a satellite above the receiver's local geodetic horizon.
 ///
 /// Both positions in ECEF meters. Returns radians in [-pi/2, pi/2].
-/// Uses the geocentric radial direction as "up" (~0.2 deg error vs. geodetic, fine for a 10 deg mask).
 pub fn elevation_angle(sat: &[f64; 3], rec: &[f64; 3]) -> f64 {
-    let rec_mag = (rec[0].powi(2) + rec[1].powi(2) + rec[2].powi(2)).sqrt();
-    let los = [sat[0] - rec[0], sat[1] - rec[1], sat[2] - rec[2]];
-    let los_mag = (los[0].powi(2) + los[1].powi(2) + los[2].powi(2)).sqrt();
-    let dot = (los[0] * rec[0] + los[1] * rec[1] + los[2] * rec[2]) / (los_mag * rec_mag);
-    dot.clamp(-1.0, 1.0).asin()
+    let geo = geodesy::ecef_to_geodetic(rec);
+    let (slat, clat) = geo.lat.sin_cos();
+    let (slon, clon) = geo.lon.sin_cos();
+    let d = [sat[0] - rec[0], sat[1] - rec[1], sat[2] - rec[2]];
+    let up = clat * clon * d[0] + clat * slon * d[1] + slat * d[2];
+    let mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    (up / mag).clamp(-1.0, 1.0).asin()
 }
 
 /// Azimuth of a satellite from the receiver's local North direction.
@@ -24,14 +28,13 @@ pub fn elevation_angle(sat: &[f64; 3], rec: &[f64; 3]) -> f64 {
 /// Returns azimuth in radians [0, 2π), measured clockwise from North.
 /// Both positions in ECEF meters.
 pub fn azimuth_angle(sat: &[f64; 3], rec: &[f64; 3]) -> f64 {
-    let lat = f64::atan2(rec[2], (rec[0].powi(2) + rec[1].powi(2)).sqrt());
-    let lon = f64::atan2(rec[1], rec[0]);
-    let (slat, clat) = (lat.sin(), lat.cos());
-    let (slon, clon) = (lon.sin(), lon.cos());
+    let geo = geodesy::ecef_to_geodetic(rec);
+    let (slat, clat) = geo.lat.sin_cos();
+    let (slon, clon) = geo.lon.sin_cos();
     let dx = sat[0] - rec[0];
     let dy = sat[1] - rec[1];
     let dz = sat[2] - rec[2];
-    let east  = -slon * dx + clon * dy;
+    let east = -slon * dx + clon * dy;
     let north = -slat * clon * dx - slat * slon * dy + clat * dz;
     f64::atan2(east, north).rem_euclid(2.0 * PI)
 }
@@ -39,7 +42,9 @@ pub fn azimuth_angle(sat: &[f64; 3], rec: &[f64; 3]) -> f64 {
 /// Sagnac effect correction (meters). Add to geometric range.
 ///
 /// ECEF rotates while the signal is in flight; this accounts for that.
-/// Typical magnitude: +-5 to 50 m depending on geometry.
+/// Typical magnitude: ±5 to 50 m depending on geometry. Receivers usually
+/// handle the same effect by rotating the satellite position instead — see
+/// [`crate::pseudorange::earth_rotation_corrected_pos`].
 pub fn sagnac_correction(sat: &[f64; 3], rec: &[f64; 3]) -> f64 {
     OMEGA_E / C * (sat[0] * rec[1] - sat[1] * rec[0])
 }
@@ -50,16 +55,25 @@ pub fn relativistic_correction(e: f64, sqrt_a: f64, ek: f64) -> f64 {
     -4.442807633e-10 * e * sqrt_a * ek.sin()
 }
 
-/// Saastamoinen tropospheric delay (meters). Assumes standard atmosphere and 50% humidity.
+/// Saastamoinen tropospheric delay (meters) at standard atmosphere, 50% humidity.
 ///
-/// Dry and wet components combined, mapped to slant range via a Neill-style obliquity factor.
-/// Good enough for simulation; real use would want surface met data.
+/// This is the *model* side a receiver applies; see
+/// [`tropospheric_delay_with_humidity`] for the truth side with actual humidity.
 pub fn tropospheric_delay(elevation: f64, height_m: f64) -> f64 {
+    tropospheric_delay_with_humidity(elevation, height_m, 0.5)
+}
+
+/// Saastamoinen tropospheric delay (meters) with explicit relative humidity.
+///
+/// Dry and wet components combined, mapped to slant range via a Neill-style
+/// obliquity factor. `rel_humidity` is clamped to [0, 1].
+pub fn tropospheric_delay_with_humidity(elevation: f64, height_m: f64, rel_humidity: f64) -> f64 {
     // Standard atmosphere (ISA lapse rates)
     let p = 1013.25 * (1.0 - 2.2557e-5 * height_m).powf(5.2568); // pressure (mbar)
-    let t = 288.15 - 0.0065 * height_m;                            // temperature (K)
-    // Water vapour pressure at 50% relative humidity (Magnus approximation)
-    let e_w = 0.5 * 6.1078 * ((17.1 * (t - 273.15)) / (235.0 + (t - 273.15))).exp();
+    let t = 288.15 - 0.0065 * height_m; // temperature (K)
+    // Water vapour pressure at the given relative humidity (Magnus approximation)
+    let rh = rel_humidity.clamp(0.0, 1.0);
+    let e_w = rh * 6.1078 * ((17.1 * (t - 273.15)) / (235.0 + (t - 273.15))).exp();
     let z_dry = 0.002277 * p;
     let z_wet = 0.002277 * (1255.0 / t + 0.05) * e_w;
     // Neill-style mapping function
@@ -77,6 +91,8 @@ pub fn iono_fallback(elevation: f64) -> f64 {
 }
 
 /// Klobuchar ionospheric delay (meters, L1) per IS-GPS-200 §20.3.3.5.2.5.
+///
+/// `phi_u` / `lambda_u` are the receiver's *geodetic* latitude/longitude (rad).
 pub fn klobuchar_delay(
     params: &KlobucharParams,
     phi_u: f64,
@@ -158,9 +174,26 @@ mod tests {
             for z in [-15_000_000.0_f64, 15_000_000.0] {
                 let sat = [x, 10_000_000.0, z];
                 let el = elevation_angle(&sat, &rec);
-                assert!(el >= -PI / 2.0 && el <= PI / 2.0);
+                assert!((-PI / 2.0..=PI / 2.0).contains(&el));
             }
         }
+    }
+
+    #[test]
+    fn elevation_matches_geodetic_up() {
+        // A satellite along the geodetic up direction at Munich must sit at 90°.
+        let rec = [4_177_984.9, 855_793.5, 4_727_443.1];
+        let geo = geodesy::ecef_to_geodetic(&rec);
+        let (slat, clat) = geo.lat.sin_cos();
+        let (slon, clon) = geo.lon.sin_cos();
+        let up = [clat * clon, clat * slon, slat];
+        let sat = [
+            rec[0] + up[0] * 20_000_000.0,
+            rec[1] + up[1] * 20_000_000.0,
+            rec[2] + up[2] * 20_000_000.0,
+        ];
+        let el = elevation_angle(&sat, &rec);
+        assert!((el - PI / 2.0).abs() < 1e-9, "el = {} rad", el);
     }
 
     #[test]
@@ -194,6 +227,17 @@ mod tests {
             let d = tropospheric_delay((el_deg as f64).to_radians(), 520.0);
             assert!(d > 0.0 && d.is_finite(), "el={}° trop={:.3}", el_deg, d);
         }
+    }
+
+    #[test]
+    fn trop_humidity_scales_wet_component() {
+        let el = 30.0_f64.to_radians();
+        let dry = tropospheric_delay_with_humidity(el, 520.0, 0.0);
+        let mid = tropospheric_delay_with_humidity(el, 520.0, 0.5);
+        let wet = tropospheric_delay_with_humidity(el, 520.0, 1.0);
+        assert!(dry < mid && mid < wet, "dry={:.3} mid={:.3} wet={:.3}", dry, mid, wet);
+        // Wet zenith delay is ~0.3–0.5 m at most; the dry part dominates.
+        assert!(wet - dry < 2.0, "wet-dry = {:.3} m", wet - dry);
     }
 
     #[test]

@@ -12,10 +12,14 @@
 //! |--------|---------|
 //! | [`rinex`] | RINEX 2.11 navigation file parser |
 //! | [`satellite`] | IS-GPS-200 satellite position and clock engine |
+//! | [`geodesy`] | WGS-84 geodetic conversions and ENU frames |
 //! | [`errors`] | Ionospheric, tropospheric, Sagnac, and relativistic models |
 //! | [`noise`] | Stochastic receiver, multipath, and SV clock noise |
-//! | [`solver`] | Non-Linear Least Squares position solver |
+//! | [`pseudorange`] | Pseudorange assembly: Sagnac rotation, SV clock, Klobuchar set |
+//! | [`solver`] | Non-Linear Least Squares position solver with DOPs |
+//! | [`stats`] | Chi-squared CDF/quantile (incomplete gamma) |
 //! | [`raim`] | Chi-squared RAIM with fault detection and exclusion |
+//! | [`engine`] | Shared simulation engine (truth/model pseudorange pipeline) |
 //!
 //! ## Quick-start example
 //!
@@ -43,10 +47,14 @@
 //! };
 //! ```
 
+pub mod engine;
 pub mod errors;
+pub mod geodesy;
 pub mod noise;
+pub mod pseudorange;
 pub mod raim;
 pub mod rinex;
 pub mod satellite;
 pub mod solver;
+pub mod stats;
 
